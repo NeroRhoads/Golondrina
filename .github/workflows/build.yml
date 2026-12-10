@@ -1,0 +1,130 @@
+name: Compilar Golondrina
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version de Syncthing-Fork, p. ej. v2.2.0.0 (vacio = la mas reciente)"
+        required: false
+        default: ""
+  schedule:
+    # Todos los dias a las 5:53 a. m. hora de Mexico (11:53 UTC)
+    - cron: "53 11 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  revisar:
+    runs-on: ubuntu-latest
+    outputs:
+      compilar: ${{ steps.r.outputs.compilar }}
+      version: ${{ steps.r.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: r
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PEDIDA: ${{ github.event.inputs.version }}
+        run: |
+          if [ -n "$PEDIDA" ]; then
+            VER="$PEDIDA"
+          else
+            VER=$(gh api repos/researchxxl/syncthing-android/releases/latest --jq .tag_name)
+          fi
+          ANTERIOR=$(cat ultima-version.txt 2>/dev/null || echo ninguna)
+          echo "Syncthing-Fork: $VER | ultima compilada: $ANTERIOR"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "$VER" != "$ANTERIOR" ]; then
+            echo "compilar=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "compilar=false" >> "$GITHUB_OUTPUT"
+            echo "Sin version nueva, no se compila."
+          fi
+
+  compilar:
+    needs: revisar
+    if: needs.revisar.outputs.compilar == 'true'
+    runs-on: ubuntu-latest
+    env:
+      VER: ${{ needs.revisar.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bajar Syncthing-Fork (con el motor de Syncthing)
+        run: git clone --depth 1 --branch "$VER" --recurse-submodules https://github.com/researchxxl/syncthing-android.git original
+
+      - name: Convertir en Golondrina
+        run: python3 preparar.py original
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Leer versiones de Go y NDK
+        working-directory: original
+        run: |
+          echo "GO_VERSION=$(grep -m1 '^go_version =' gradle/libs.versions.toml | sed -E 's/.*"([0-9.]+)".*/\1/')" >> "$GITHUB_ENV"
+          echo "NDK_VERSION=$(grep -m1 'ndk-version = ' gradle/libs.versions.toml | cut -d '"' -f 2)" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Instalar NDK
+        run: |
+          echo "NDK $NDK_VERSION en $ANDROID_HOME"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+          ls "$ANDROID_HOME/ndk"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Preparar clave de firma
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/clave.p12"
+
+      - name: Compilar
+        working-directory: original
+        env:
+          SYNCTHING_RELEASE_STORE_FILE: ${{ runner.temp }}/clave.p12
+          SYNCTHING_RELEASE_KEY_ALIAS: colibri
+          SIGNING_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          unset ANDROID_NDK_HOME
+          git config --global --add safe.directory '*'
+          chmod +x gradlew
+          ./gradlew --no-daemon buildNative assembleRelease
+
+      - name: Revisar firma
+        run: |
+          ls -la original/app/build/outputs/apk/release/
+          APK=$(ls original/app/build/outputs/apk/release/*.apk | head -1)
+          cp "$APK" Golondrina.apk
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" verify --print-certs Golondrina.apk | head -3
+          unzip -l Golondrina.apk | grep "lib/" || true
+
+      - name: Publicar en Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${VER}-${{ github.run_number }}"
+          gh release create "$TAG" Golondrina.apk \
+            --title "Golondrina $VER (compilacion ${{ github.run_number }})" \
+            --notes "Basada en Syncthing-Fork $VER."
+
+      - name: Guardar version compilada
+        run: |
+          echo "$VER" > ultima-version.txt
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add ultima-version.txt
+          git commit -m "Golondrina $VER" || echo "Sin cambios"
+          git push
