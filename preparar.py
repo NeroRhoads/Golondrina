@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convierte el codigo de Syncthing-Fork (researchxxl/syncthing-android) en Golondrina.
+"""Golondrina: convierte el codigo de Syncthing-Fork (researchxxl/syncthing-android) en Golondrina.
 
 Uso: python3 preparar.py <carpeta del codigo>
 Si el codigo original cambio y algo no se encuentra, falla diciendo que.
@@ -49,31 +49,47 @@ cambiar("syncthing/build-syncthing.py", r"\n(def fail\()",
         desc="def fail (para filtrar BUILD_TARGETS)")
 print("[2] motor solo arm64")
 
-# 3. Valores de privacidad de fabrica (una sola vez, en la primera apertura).
-#    Despues se pueden cambiar en Ajustes y no se vuelven a tocar.
+# 3. Valores de privacidad de fabrica.
+#    Se ponen en generateConfig(), justo despues de que Syncthing crea config.xml y en el
+#    mismo guardado, antes de que Syncthing arranque por primera vez. Asi quedan dentro
+#    del propio archivo y no dependen de una marca aparte (la version anterior usaba la
+#    pref "golondrina_valores_listos" en updateIfNeeded y no siempre quedaron puestos).
+#    Solo pasa al crear una configuracion nueva: despues se pueden cambiar en Ajustes.
+CONFIG = "app/src/main/java/com/nutomic/syncthingandroid/util/ConfigXml.java"
 BLOQUE = '''
-        // Golondrina: valores de fabrica (solo en casa, sin servidores externos). Una sola vez.
-        android.content.SharedPreferences golPrefs = PreferenceManager.getDefaultSharedPreferences(mContext);
-        if (!golPrefs.getBoolean("golondrina_valores_listos", false)) {
-            changed = setConfigElement(options, "globalAnnounceEnabled", false) || changed;
-            changed = setConfigElement(options, "relaysEnabled", false) || changed;
-            changed = setConfigElement(options, "natEnabled", false) || changed;
-            changed = setConfigElement(options, "localAnnounceEnabled", true) || changed;
-            changed = setConfigElement(options, "crashReportingEnabled", false) || changed;
-            changed = setConfigElement(options, "urAccepted", Integer.toString(Options.USAGE_REPORTING_DENIED)) || changed;
-            android.content.SharedPreferences.Editor golEd = golPrefs.edit();
-            golEd.putBoolean("golondrina_valores_listos", true);
-            if (!golPrefs.contains(Constants.PREF_START_SERVICE_ON_BOOT)) {
-                golEd.putBoolean(Constants.PREF_START_SERVICE_ON_BOOT, true);
-            }
-            golEd.apply();
-            Log.i(TAG, "Golondrina: valores de fabrica aplicados.");
+        // Golondrina: valores de fabrica (solo en casa, sin servidores externos).
+        Element golOptions = (Element) mConfig.getDocumentElement()
+                .getElementsByTagName("options").item(0);
+        if (golOptions == null) {
+            throw new OpenConfigException();
         }
+        changed = setConfigElement(golOptions, "globalAnnounceEnabled", false) || changed;
+        changed = setConfigElement(golOptions, "relaysEnabled", false) || changed;
+        changed = setConfigElement(golOptions, "natEnabled", false) || changed;
+        changed = setConfigElement(golOptions, "localAnnounceEnabled", true) || changed;
+        changed = setConfigElement(golOptions, "crashReportingEnabled", false) || changed;
+        changed = setConfigElement(golOptions, "urAccepted", Integer.toString(Options.USAGE_REPORTING_DENIED)) || changed;
+        android.content.SharedPreferences golPrefs = PreferenceManager.getDefaultSharedPreferences(mContext);
+        if (!golPrefs.contains(Constants.PREF_START_SERVICE_ON_BOOT)) {
+            golPrefs.edit().putBoolean(Constants.PREF_START_SERVICE_ON_BOOT, true).apply();
+        }
+        Log.i(TAG, "Golondrina: valores de fabrica puestos en la configuracion nueva.");
 '''
-cambiar("app/src/main/java/com/nutomic/syncthingandroid/util/ConfigXml.java",
-        r'(changed = setConfigElement\(options, "startBrowser", defaultOptions\.startBrowser\) \|\| changed;\n)',
-        lambda m: m.group(1) + BLOQUE, desc="linea de startBrowser")
-print("[3] valores de fabrica: sin descubrimiento global, sin relays, sin NAT, sin reportes; siempre en segundo plano")
+cambiar(CONFIG,
+        r'(?s)(public void generateConfig\(\)[^{]*\{.*?parseConfig\(\);\n\s*Boolean changed = false;\n)',
+        lambda m: m.group(1) + BLOQUE, desc="inicio de generateConfig (parseConfig + Boolean changed)")
+_, t = leer(CONFIG)
+if "golondrina_valores_listos" in t:
+    falla("ConfigXml.java ya trae el bloque viejo de golondrina_valores_listos")
+
+# Valores por defecto del modelo Options (se usan cuando falta un dato): tambien apagados.
+OPC = "app/src/main/java/com/nutomic/syncthingandroid/model/Options.java"
+for campo, valor in (("globalAnnounceEnabled", "false"), ("relaysEnabled", "false"),
+                     ("natEnabled", "false"), ("crashReportingEnabled", "false")):
+    cambiar(OPC, rf"(public boolean {campo} = )true;", rf"\g<1>{valor};", desc=f"{campo} en Options")
+cambiar(OPC, r"(public int urAccepted = )0;", r"\g<1>-1;", desc="urAccepted en Options")
+print("[3] valores de fabrica en la configuracion nueva: sin descubrimiento global, sin relays, "
+      "sin NAT, sin informes; siempre en segundo plano")
 
 # 4. Nombre visible
 res = raiz / "app/src/main/res"
